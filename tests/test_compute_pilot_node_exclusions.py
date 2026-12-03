@@ -31,7 +31,6 @@ def z(monkeypatch):
     monkeypatch.setattr(module, "engines", module.EngineManager())
     monkeypatch.setattr(module, "add_log_line", lambda *args: None)
     monkeypatch.setattr(module, "set_status_message", lambda *args: None)
-    monkeypatch.setattr(module, "_prepare_engine_runtime", lambda: "/pinned/slurm_to_zslurm")
     monkeypatch.setattr(module, "_engine_submission_environment", lambda: {})
     monkeypatch.setattr(module.time, "sleep", lambda *args: None)
     module.gb.log_file = io.StringIO()

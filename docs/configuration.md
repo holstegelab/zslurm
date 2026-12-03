@@ -57,6 +57,11 @@ The manager reads the following cluster-policy keys from `~/.zslurm/config.yaml`
   - ordered partition preference list for compute autogrow
 - **`node_profiles`**
   - per-partition `cores` and `mem_gb` used by autogrow planning
+- **`engine_environment`**
+  - optional absolute Conda or venv prefix on a filesystem shared with the
+    workers, for example `/shared/conda/envs/clustersnake`. Engines use its
+    `bin/python` and `bin/zslurm_chief`. Omit this setting to use the manager's
+    installation.
 - **`default_engine_cores`**
   - default CPU count for manually started pilots; `0` requests an exclusive
     node

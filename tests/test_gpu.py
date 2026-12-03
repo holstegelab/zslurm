@@ -487,7 +487,7 @@ def test_worker_gpu_request_has_profile_gres_and_pinned_runtime(z, monkeypatch):
     z.status.maintenance_window_enable = False
     calls = []
     monkeypatch.setattr(z, 'Popen', lambda args, **k: calls.append((args,k)) or SimpleNamespace(communicate=lambda:(b'123\n',b'')))
-    monkeypatch.setattr(z, '_prepare_engine_runtime', lambda:'/pinned/slurm_to_zslurm')
+    monkeypatch.setattr(z, '_prepare_engine_runtime', lambda env, prefix: ['/pinned/slurm_to_zslurm'])
     monkeypatch.setattr(z, '_engine_submission_environment', lambda:{'PINNED':'yes'})
     monkeypatch.setattr(z.time, 'sleep', lambda *a:None)
     result = z.engines.start_slurm(None, 2, '5-00:00:00', 'gpu', None, 0)

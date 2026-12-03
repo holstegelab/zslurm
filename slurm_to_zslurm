@@ -1,37 +1,32 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""Start a pilot from its selected ZSlurm installation."""
+import os
+from pathlib import Path
+import sys
 
-# Keep an engine in the same installation as the submitting manager. This is
-# portable across conda, venv and system installs and avoids embedding a
-# cluster- or user-specific environment path in the shared repository.
-launcher_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
-# A relocated environment can provide its bin directory explicitly when the
-# inherited Slurm PATH is not sufficient.
-if [[ -n "${ZSLURM_ENGINE_ENV_BIN:-}" ]]; then
-    export PATH="${ZSLURM_ENGINE_ENV_BIN}:${PATH}"
-fi
+def main(args):
+    if args[:1] == ["--zslurm-runtime"]:
+        if len(args) < 4:
+            sys.exit("slurm_to_zslurm: --zslurm-runtime needs Python, chief, and bin paths")
+        python, chief, env_bin = args[1:4]
+        args = args[4:]
+    else:
+        # pip/setuptools binds the installed script's shebang to its Python.
+        # This also works for a spooled script submitted by an older manager.
+        python = os.environ.get("ZSLURM_ENGINE_PYTHON") or sys.executable
+        env_bin = os.environ.get("ZSLURM_ENGINE_ENV_BIN") or os.path.dirname(python)
+        chief = os.environ.get("ZSLURM_CHIEF_PATH")
+        if not chief:
+            sibling = Path(__file__).with_name("zslurm_chief")
+            chief = str(sibling if sibling.is_file() else Path(env_bin) / "zslurm_chief")
 
-run_chief() {
-    local chief=$1
-    shift
-    if [[ -n "${ZSLURM_ENGINE_PYTHON:-}" ]]; then
-        if [[ ! -x "${ZSLURM_ENGINE_PYTHON}" ]]; then
-            echo "slurm_to_zslurm: ZSLURM_ENGINE_PYTHON is not executable" >&2
-            exit 127
-        fi
-        exec "${ZSLURM_ENGINE_PYTHON}" "${chief}" "$@"
-    fi
-    exec "${chief}" "$@"
-}
+    os.environ["PATH"] = env_bin + os.pathsep + os.environ.get("PATH", os.defpath)
+    try:
+        os.execv(python, [python, chief, *args])
+    except OSError as error:
+        sys.exit(f"slurm_to_zslurm: cannot start {chief} using {python}: {error}")
 
-if [[ -n "${ZSLURM_CHIEF_PATH:-}" ]]; then
-    run_chief "${ZSLURM_CHIEF_PATH}" "$@"
-elif [[ -x "${launcher_dir}/zslurm_chief" ]]; then
-    run_chief "${launcher_dir}/zslurm_chief" "$@"
-elif command -v zslurm_chief >/dev/null 2>&1; then
-    run_chief "$(command -v zslurm_chief)" "$@"
-fi
 
-echo "slurm_to_zslurm: zslurm_chief is not installed next to the launcher or on PATH" >&2
-exit 127
+if __name__ == "__main__":
+    main(sys.argv[1:])

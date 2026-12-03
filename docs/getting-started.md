@@ -26,13 +26,24 @@ conda activate clustersnake
 python -m pip install .
 ```
 
-Install the manager and worker entry points into the same environment. The
-manager resolves the pilot launcher, `zslurm_chief`, and its Python interpreter
-before calling `sbatch`, then exports their exact paths to the pilot. This is
-portable across Snellius and Spider even though Slurm copies the launcher to a
-spool directory. `ZSLURM_ENGINE_LAUNCHER`, `ZSLURM_CHIEF_PATH`,
-`ZSLURM_ENGINE_PYTHON`, and `ZSLURM_ENGINE_ENV_BIN` remain explicit overrides
-for relocated or deliberately split installations.
+Start `zslurm` in the environment where you installed it. By default, each
+pilot uses that installation's chief and the manager's Python interpreter.
+For example, a manager started in `snakemake` starts its chiefs in
+`snakemake`. The manager passes absolute paths as batch-script arguments so
+this works even when Slurm copies the script and strips the submission
+environment. A single installation in a Conda environment or venv is enough.
+
+To run all chiefs in a separate environment, install the same ZSlurm release
+there and set its shared filesystem prefix in `~/.zslurm/config.yaml`.
+
+```yaml
+engine_environment: /shared/conda/envs/clustersnake
+```
+
+Replace the example path with the prefix on your cluster. The manager reads
+this setting at startup. Existing per-path overrides `ZSLURM_CHIEF_PATH`,
+`ZSLURM_ENGINE_PYTHON`, and `ZSLURM_ENGINE_ENV_BIN` take precedence. Sites
+using their own batch script can still select it with `ZSLURM_ENGINE_LAUNCHER`.
 
 Check the installed manager and pilot binaries before starting an instance:
 

@@ -52,7 +52,7 @@ shared **storage budgets** so a run never blows its disk/tape quota.
             │ register / poll / request_jobs (RPC, base_port)
             ▼
    ENGINES = zslurm_chief, one per Slurm allocation (pilot job)
-   sbatch -N1 ... slurm_to_zslurm → conda activate → zslurm_chief
+   sbatch -N1 ... slurm_to_zslurm → selected Python → zslurm_chief
    • pull jobs that fit free cores/mem, Popen each in its own process group
    • psutil + cgroup v1/v2 monitoring, stuck/OOM detection, report back
 ```
@@ -99,11 +99,13 @@ Two in-memory singletons hold **all** state: `jobs = JobManager()` (`zslurm:1502
 
 ### Engine lifecycle (pilot jobs / glidein)
 
-`EngineManager.start_slurm` (`zslurm:1982`) builds
+`EngineManager.start_slurm` builds
 `sbatch -N1 -p <part> [--exclusive|--cpus-per-task=N] [--constraint <feat>]
-[--array=0-(n-1)] -J <instance> -t <time> slurm_to_zslurm -a <addr> -p <port> -t <lpart>`.
-`slurm_to_zslurm` is a 6-line shim that conda-activates `clustersnake` and execs
-`zslurm_chief`. The engine **self-registers** (`register`, up to 5 retries with 30–210 s
+[--array=0-(n-1)] -J <instance> -t <time> <launcher> --zslurm-runtime <python> <chief> <bin>
+-a <addr> -p <port> --instance <instance> -t <lpart>`.
+The bundled launcher runs the selected chief with the selected Python. Their paths
+come from the manager's installation by default, or from the environment prefix
+set in `engine_environment`. The engine **self-registers** (`register`, up to 5 retries with 30–210 s
 backoff, `zslurm_chief:467-490`), advertising its real cores/mem/SSD, then enters a
 20 s poll loop. The manager **never connects to engines**; control flows back as the
 return value of `poll` (commands `STOP/DIE/CANCEL/REREGISTER/DEASSIGN`,
