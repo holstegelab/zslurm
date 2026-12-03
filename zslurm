@@ -221,6 +221,19 @@ def _placement_score(
     )
 
 
+# Reservations are float sums of fractional requests (7.5 cores, 0.95 cores,
+# 4381.78 MB, ...). Releasing them in a different order than they were added
+# leaves residues such as 1e-13 cores or 1e-10 MB on an empty engine. Anything
+# below this is accounting noise, never a real reservation.
+RESERVATION_EPSILON = 1e-6
+
+
+def _snap_reservation(value):
+    """Clamp float residue of a CPU/memory/SSD reservation to exactly zero."""
+    value = float(value)
+    return 0.0 if value < RESERVATION_EPSILON else value
+
+
 def _consolidation_job_resources(job):
     """Return the resources autoconsolidation must retain for one job.
 
@@ -365,8 +378,9 @@ def _consolidation_keep_engines(engines_sorted, pending, held_jobs,
         cpu = max(canonical[0], float(getattr(engine, 'res_cpu_reserved', 0.0)))
         mem = max(canonical[1], float(getattr(engine, 'res_mem_reserved_mb', 0.0)))
         reserved[engine.engine_id] = (cpu, mem)
-        if (engine.engine_id in holdings or engine.jobs or cpu > 0.0 or mem > 0.0
-                or getattr(engine, 'res_ssd_reserved_gb', 0.0) > 0.0
+        if (engine.engine_id in holdings or engine.jobs
+                or cpu >= RESERVATION_EPSILON or mem >= RESERVATION_EPSILON
+                or getattr(engine, 'res_ssd_reserved_gb', 0.0) >= RESERVATION_EPSILON
                 or getattr(engine, 'gpu_allocations', None)):
             keep_ids.add(engine.engine_id)
     needed_cpu = int(math.ceil(sum(d[0] for d in buckets.values())
@@ -4344,8 +4358,8 @@ class JobManager(object):
                     ),
                 }
 
-            engine.res_cpu_reserved = max(0.0, future_cpu)
-            engine.res_mem_reserved_mb = max(0.0, future_mem_mb)
+            engine.res_cpu_reserved = _snap_reservation(future_cpu)
+            engine.res_mem_reserved_mb = _snap_reservation(future_mem_mb)
             job.held_ncpu = target_cpu
             job.held_mem = target_mem_mb
             job.lease_epoch = int(getattr(job, 'lease_epoch', 0)) + 1
@@ -4425,17 +4439,14 @@ class JobManager(object):
                         try:
                             alloc = float(getattr(job, 'ssd_alloc_gb', 0.0))
                             if alloc > 0.0:
-                                e.res_ssd_reserved_gb -= alloc
-                                if e.res_ssd_reserved_gb < 0:
-                                    e.res_ssd_reserved_gb = 0.0
+                                e.res_ssd_reserved_gb = _snap_reservation(
+                                    e.res_ssd_reserved_gb - alloc)
                             job.ssd_alloc_gb = 0.0
                         except Exception:
                             import traceback
                             traceback.print_exc()
-                        if e.res_cpu_reserved < 0:
-                            e.res_cpu_reserved = 0.0
-                        if e.res_mem_reserved_mb < 0:
-                            e.res_mem_reserved_mb = 0.0
+                        e.res_cpu_reserved = _snap_reservation(e.res_cpu_reserved)
+                        e.res_mem_reserved_mb = _snap_reservation(e.res_mem_reserved_mb)
 
                 if (
                     job.state == "RUNNING"

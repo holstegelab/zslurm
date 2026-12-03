@@ -350,3 +350,32 @@ def test_consolidation_does_not_override_automatic_end_of_life_drain(z, monkeypa
     iteration(z, monkeypatch)
     assert e.status == z.PHASING_OUT and e.end_of_life_drain
 
+
+
+@pytest.mark.parametrize('reservation,residue', [
+    ('res_cpu_reserved', 1.6342482922482304e-13),
+    ('res_mem_reserved_mb', 1.1641532182693481e-10),
+    ('res_ssd_reserved_gb', 1e-9)])
+def test_float_residue_does_not_pin_an_empty_pilot(z, reservation, residue):
+    # Observed on zslurm_fcn81 2026-12-03: 19 empty pilots kept for 8 hours.
+    e = engine(z, 'residue', 12)
+    setattr(e, reservation, residue)
+    assert plan(z, [e])[1] == set()
+
+
+def test_fractional_release_order_leaves_no_reservation(z):
+    e = engine(z, 'frac', 12, cores=192, memory=344064)
+    started = []
+    for i, (cores, memory) in enumerate([(7.5, 4381.78046875), (0.95, 653.537890625),
+                                         (1.85, 1800.0), (0.7, 200.0), (22.75, 38000.0),
+                                         (0.1, 2000.0)] * 5):
+        j = job(z, f'j{i}', cores=cores, memory=memory)
+        z.jobs.job_start('frac', j.jobid)
+        started.append(j)
+    for j in reversed(started[::2]):
+        z.jobs.job_done(j.jobid, 0)
+    for j in started[1::2]:
+        z.jobs.job_done(j.jobid, 0)
+    assert e.res_cpu_reserved == 0.0
+    assert e.res_mem_reserved_mb == 0.0
+    assert plan(z, [e])[1] == set()
