@@ -17,7 +17,7 @@ login node at the same time. They must:
 
 Design (pure stdlib; no third-party deps so it imports anywhere)
 ----------------------------------------------------------------
-State normally lives under ~/.zslurm/ (shared home, visible from every
+State normally lives under ~/.zslurm/ or $ZSLURM_HOME (shared home, visible from every
 login/compute node).  On legacy installations where ~/.zslurm is a YAML file,
 runtime state lives under ~/.zslurm.d/ instead:
 
@@ -57,9 +57,23 @@ import time
 # Paths
 # --------------------------------------------------------------------------- #
 # Match zslurm_shared's compatibility layout without importing it here (this
-# coordination module intentionally remains usable with only the stdlib).
+# coordination module intentionally remains usable with only the stdlib),
+# including its $ZSLURM_HOME / $ZSLURM_CONFIG_FILE deployment overrides.
 LEGACY_CONFIG_PATH = os.path.expanduser("~/.zslurm")
-STATE_DIR = (
+
+
+def _storage_overrides(environ=None):
+    env = os.environ if environ is None else environ
+    out = {}
+    for name in ("ZSLURM_HOME", "ZSLURM_CONFIG_FILE"):
+        value = str(env.get(name) or "").strip()
+        if value:
+            out[name] = os.path.abspath(os.path.expanduser(value))
+    return out
+
+
+STORAGE_OVERRIDES = _storage_overrides()
+STATE_DIR = STORAGE_OVERRIDES.get("ZSLURM_HOME") or (
     LEGACY_CONFIG_PATH + ".d"
     if os.path.isfile(LEGACY_CONFIG_PATH)
     else LEGACY_CONFIG_PATH
@@ -76,6 +90,17 @@ LOG_PATH    = os.path.join(STATE_DIR, "offloader.log")
 # Directory of the python running us -> the conda env's bin/ that holds the zs*
 # clients and the zslurm manager. Lets the CLIs work without `conda activate`.
 BIN_DIR     = os.path.dirname(os.path.abspath(sys.executable))
+
+
+def _storage_env_script(overrides):
+    """Shell lines giving a node manager exactly the coordinator's layout."""
+    lines = []
+    for name in ("ZSLURM_HOME", "ZSLURM_CONFIG_FILE"):
+        if name in overrides:
+            lines.append("export %s=%s" % (name, shlex.quote(overrides[name])))
+        else:
+            lines.append("unset %s 2>/dev/null || true" % name)
+    return "\n".join(lines)
 
 
 def _ensure_dirs():
@@ -748,9 +773,10 @@ def provision_node(partition="genoa", cores=24, walltime="1-00:00:00",
 #SBATCH -t {walltime}
 {time_min_directive}#SBATCH -o {logdir}/manager_node-%j.out
 set -uo pipefail
-# Normalize env so manager and coordinator use the same instance directory
-# (~/.zslurm/instances, or ~/.zslurm.d/instances with a legacy config file).
-unset ZSLURM_HOME 2>/dev/null || true
+# Normalize env so manager and coordinator use the same config and instance
+# directory (~/.zslurm/instances, ~/.zslurm.d/instances with a legacy config
+# file, or the coordinator's $ZSLURM_HOME/$ZSLURM_CONFIG_FILE).
+{storage_env}
 # Make the clustersnake env binaries available without relying on `conda activate`
 # (absolute PATH is authoritative; conda.sh is best-effort for runtime libs).
 source {conda_sh} 2>/dev/null && conda activate {env_name} 2>/dev/null || true
@@ -792,7 +818,8 @@ wait $MGR
 kill $ENG 2>/dev/null
 """.format(partition=partition, cores=cores, mem_mb=mem_mb, walltime=walltime,
            time_min_directive=time_min_directive,
-           logdir=logdir, conda_sh=conda_sh, env_name=env_name, tok=tok, bindir=BIN_DIR)
+           logdir=logdir, conda_sh=conda_sh, env_name=env_name, tok=tok, bindir=BIN_DIR,
+           storage_env=_storage_env_script(STORAGE_OVERRIDES))
 
     with open(script, "w") as fh:
         fh.write(body)

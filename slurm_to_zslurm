@@ -5,7 +5,20 @@ from pathlib import Path
 import sys
 
 
+# Storage selection a manager may pass explicitly, so a pilot resolves the
+# manager's config and instance files even when Slurm exports no environment.
+STORAGE_ENV_NAMES = ("ZSLURM_HOME", "ZSLURM_CONFIG_FILE")
+
+
 def main(args):
+    while args[:1] == ["--zslurm-env"]:
+        if len(args) < 2 or "=" not in args[1]:
+            sys.exit("slurm_to_zslurm: --zslurm-env needs NAME=VALUE")
+        name, value = args[1].split("=", 1)
+        if name not in STORAGE_ENV_NAMES:
+            sys.exit(f"slurm_to_zslurm: --zslurm-env does not accept {name}")
+        os.environ[name] = value
+        args = args[2:]
     if args[:1] == ["--zslurm-runtime"]:
         if len(args) < 4:
             sys.exit("slurm_to_zslurm: --zslurm-runtime needs Python, chief, and bin paths")

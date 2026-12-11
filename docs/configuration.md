@@ -2,7 +2,7 @@
 
 [Overview](../README.md) · [Getting started](getting-started.md) · [Snakemake](snakemake.md)
 
-[Defaults](#current-fallback-defaults) · [Config keys](#config-keys-now-supported) · [Snellius example](#example-config) · [Spider example](#spider-example)
+[Config location](#config-file-and-state-location) · [Defaults](#current-fallback-defaults) · [Config keys](#config-keys-now-supported) · [Snellius example](#example-config) · [Spider example](#spider-example)
 
 ## Site selection and defaults
 
@@ -11,6 +11,40 @@ Set `cluster_site` to `snellius`, `spider` or `generic` in
 from its fully qualified hostname and otherwise uses generic defaults.
 Explicit configuration overrides those defaults. See the
 [installation guide](getting-started.md) for config locations and updates.
+
+### Config file and state location
+
+By default the manager, chiefs and clients read `~/.zslurm/config.yaml` and
+keep instance files and other mutable state in `~/.zslurm` (or `~/.zslurm.d`
+next to a legacy `~/.zslurm` YAML file). Two environment variables select
+another location without changing `HOME`:
+
+- **`ZSLURM_HOME`**: directory holding `instances/` and other runtime state
+  (used instead of `~/.zslurm`). Its config defaults to
+  `$ZSLURM_HOME/config.yaml`; a missing file there means built-in defaults,
+  as for a fresh `~/.zslurm`.
+- **`ZSLURM_CONFIG_FILE`**: the config YAML. It must exist; the manager and
+  chiefs refuse to start otherwise. `zslurm --update-config` writes to it.
+
+Either may be set alone; relative paths are made absolute against the current
+directory. A workflow can keep a private config and instance set next to its
+data:
+
+```bash
+export ZSLURM_HOME=/project/run-01/.zslurm
+export ZSLURM_CONFIG_FILE=/project/run-01/zslurm.yaml
+zslurm --headless --instance-name run-01 ...
+```
+
+Every process that must see the manager needs the same values: `zsbatch`,
+`zsqueue`, `zscancel`, `zscontrol`, `zsstatus`, `zsstats`, `zslurm_lease`,
+`zsoffload`, and a Snakemake executor that discovers instances through
+`zslurm_shared` (export the variables before starting Snakemake). The manager passes its absolute values to
+the chiefs it starts, both as environment and as launcher arguments, so pilots
+resolve the same instance even when Slurm exports no environment. A site
+`ZSLURM_ENGINE_LAUNCHER` receives them only in its environment and must pass
+them on. Chiefs started by hand need the variables set explicitly. Without the
+variables, behaviour is unchanged.
 
 ### Current fallback defaults
 
@@ -183,6 +217,11 @@ queued pilot is expected to start.
     sizing that backfill window (default `1800`)
 - **`phaseout_backfill_min_window_sec`**
   - do not backfill at all unless at least this much is reclaimable (default `3600`)
+- **`job_id_floor`**
+  - lowest job ID the manager issues (default unset: a random start below
+    1,000,000). Combined with `zslurm --job-id-floor N`; the larger value
+    applies. Must be between 0 and 2,000,000,000. See
+    [job-ID floor](operations.md#job-id-floor)
 - **`consolidation_drain_horizon_sec`**
   - residual work at which an engine counts as fully loaded in the keep-score
     (default `21600`, i.e. 6 hours)

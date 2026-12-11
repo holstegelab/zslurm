@@ -26,13 +26,29 @@ import tempfile
 DEFAULT_INSTANCE_NAME = "zslurm"
 
 
-def default_storage_layout(home=None):
+# Optional deployment overrides.  ZSLURM_HOME replaces the directory that holds
+# instances/ and other mutable state; ZSLURM_CONFIG_FILE selects the YAML config.
+HOME_ENV = "ZSLURM_HOME"
+CONFIG_FILE_ENV = "ZSLURM_CONFIG_FILE"
+STORAGE_ENV_NAMES = (HOME_ENV, CONFIG_FILE_ENV)
+
+
+def _override_path(value):
+    return os.path.abspath(os.path.expanduser(str(value)))
+
+
+def default_storage_layout(home=None, environ=None):
     """Resolve new directory and legacy single-file configuration layouts.
 
     Early ZSlurm installations stored YAML directly in ``~/.zslurm``.  Newer
     releases need a directory there for per-instance discovery.  A shared
     installation must not overwrite or rename that legacy file, so keep
     reading it and place mutable runtime state in ``~/.zslurm.d`` instead.
+
+    Without an explicit *home*, ``$ZSLURM_HOME`` replaces that state directory
+    (its config defaults to ``$ZSLURM_HOME/config.yaml``) and
+    ``$ZSLURM_CONFIG_FILE`` replaces the config file.  ``overrides`` lists the
+    absolute values to hand to processes that must resolve the same layout.
     """
 
     base_home = os.path.expanduser("~") if home is None else os.fspath(home)
@@ -43,11 +59,24 @@ def default_storage_layout(home=None):
     else:
         config_home = legacy_path
         config_file = os.path.join(config_home, "config.yaml")
+    overrides = {}
+    if home is None:
+        env = os.environ if environ is None else environ
+        state_home = str(env.get(HOME_ENV) or "").strip()
+        config_override = str(env.get(CONFIG_FILE_ENV) or "").strip()
+        if state_home:
+            config_home = _override_path(state_home)
+            config_file = os.path.join(config_home, "config.yaml")
+            overrides[HOME_ENV] = config_home
+        if config_override:
+            config_file = _override_path(config_override)
+            overrides[CONFIG_FILE_ENV] = config_file
     return {
         "config_home": config_home,
         "instance_dir": os.path.join(config_home, "instances"),
         "config_file": config_file,
         "legacy_file": legacy_path,
+        "overrides": overrides,
     }
 
 
@@ -56,6 +85,15 @@ CONFIG_HOME = _STORAGE_LAYOUT["config_home"]
 INSTANCE_DIR = _STORAGE_LAYOUT["instance_dir"]
 USER_CONFIG_FILENAME = _STORAGE_LAYOUT["config_file"]
 LEGACY_USER_CONFIG_FILENAME = _STORAGE_LAYOUT["legacy_file"]
+
+
+def storage_environment():
+    """Absolute ZSLURM_HOME/ZSLURM_CONFIG_FILE values this process uses.
+
+    Empty with the default layout.  Chiefs and other helper processes started
+    by the manager receive these so they resolve the same instance files.
+    """
+    return dict(_STORAGE_LAYOUT["overrides"])
 
 
 # COMMANDS
@@ -297,6 +335,11 @@ def _resolve_config_path(config_path=None):
     return os.path.expanduser(USER_CONFIG_FILENAME)
 
 
+def _config_path_is_explicit(config_path=None):
+    return (config_path is not None
+            or CONFIG_FILE_ENV in _STORAGE_LAYOUT["overrides"])
+
+
 def _config_for_disk(config):
     cfg = copy.deepcopy(config or {})
     for compat_key in ("port", "rpcpath", "job_name", "address", "advertise_address", "_config_path"):
@@ -326,7 +369,12 @@ def _safe_name(name):
 
 def _instance_path(name):
     _ensure_storage()
-    return os.path.join(INSTANCE_DIR, f"{_safe_name(name)}.yaml")
+    path = os.path.join(INSTANCE_DIR, f"{_safe_name(name)}.yaml")
+    # Instance reads, writes and stale-instance cleanup stay inside the
+    # selected instance directory, whatever name a record contains.
+    if os.path.dirname(os.path.abspath(path)) != os.path.abspath(INSTANCE_DIR):
+        raise ValueError(f"instance name {name!r} escapes {INSTANCE_DIR}")
+    return path
 
 
 def get_instance_names():
@@ -441,7 +489,7 @@ def get_config(config_path=None, instance=None):
         loaded = read_yaml_config(config_file) or {}
         if isinstance(loaded, dict):
             config = loaded
-    elif config_path is not None:
+    elif _config_path_is_explicit(config_path):
         raise RuntimeError(f"Config file {config_file} not found")
 
     # Overlay instance runtime if provided

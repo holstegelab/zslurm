@@ -69,7 +69,8 @@ DEFAULT_NODE_PROFILES = {
 
 
 def _prepare_engine_runtime(env, engine_environment=None, *, local=False,
-                            runtime_dir=None, python_executable=None):
+                            runtime_dir=None, python_executable=None,
+                            storage_env=None):
     """Build the chief command and set runtime paths in the child's private env."""
     runtime_dir = runtime_dir or os.path.dirname(os.path.realpath(__file__))
     worker_bin = runtime_dir
@@ -87,6 +88,11 @@ def _prepare_engine_runtime(env, engine_environment=None, *, local=False,
     env_bin = os.path.abspath(env.get("ZSLURM_ENGINE_ENV_BIN") or os.path.dirname(python))
     env.update(ZSLURM_ENGINE_PYTHON=python, ZSLURM_CHIEF_PATH=chief,
                ZSLURM_ENGINE_ENV_BIN=env_bin)
+    # A manager using ZSLURM_HOME/ZSLURM_CONFIG_FILE must start chiefs that
+    # resolve the same config and instance files (absolute, cwd-independent).
+    storage_env = (zslurm_shared.storage_environment()
+                   if storage_env is None else dict(storage_env))
+    env.update(storage_env)
     if not local and env.get("ZSLURM_ENGINE_LAUNCHER"):
         # A site launcher owns its worker-side paths, arguments and #SBATCH directives.
         return [env["ZSLURM_ENGINE_LAUNCHER"]]
@@ -99,7 +105,10 @@ def _prepare_engine_runtime(env, engine_environment=None, *, local=False,
         return [python, chief]
     # Script arguments survive both sbatch spooling and --export=NONE.
     launcher = os.path.join(runtime_dir, "slurm_to_zslurm")
-    return [launcher, "--zslurm-runtime", python, chief, env_bin]
+    storage_args = []
+    for name in sorted(storage_env):
+        storage_args.extend(["--zslurm-env", f"{name}={storage_env[name]}"])
+    return [launcher, *storage_args, "--zslurm-runtime", python, chief, env_bin]
 
 
 def _engine_submission_environment(environ=None):
@@ -975,6 +984,33 @@ def _cfg_compute_pilot_exclude_nodes(value):
     return tuple(sorted(set(checked)))
 
 
+# Handover snapshots carry the job-ID counter as an XML-RPC int (32-bit).
+JOB_ID_FLOOR_MAX = 2000000000
+
+
+def _cfg_job_id_floor(*values):
+    """Return the largest configured job-ID floor (0 when none is set).
+
+    Accepts the ``job_id_floor`` config value and the ``--job-id-floor``
+    option; both are validated before the manager registers an instance.
+    """
+    floor = 0
+    for value in values:
+        if value is None or value == "":
+            continue
+        if isinstance(value, bool):
+            raise ValueError("job_id_floor must be a non-negative integer")
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise ValueError("job_id_floor must be a non-negative integer")
+        if number < 0 or number > JOB_ID_FLOOR_MAX:
+            raise ValueError(
+                f"job_id_floor must be between 0 and {JOB_ID_FLOOR_MAX}")
+        floor = max(floor, number)
+    return floor
+
+
 def _discover_slurm_partitions():
     """Validate physical routes when Slurm is available; never query per job."""
     try:
@@ -1679,6 +1715,7 @@ class DummyJob(Job):
 class JobManager(object):
     def __init__(self):
         self.jobid_counter = numpy.random.randint(0, 1000000)
+        self.jobid_floor = 0
 
         self.jobs_by_id = OrderedDict()
         
@@ -1750,6 +1787,20 @@ class JobManager(object):
             if value:
                 return str(value)
         return None
+
+    def apply_jobid_floor(self, floor, issued_counter=None):
+        """Never issue an ID below *floor* or an already issued counter.
+
+        ``issued_counter`` is a counter imported from another manager (handover).
+        The counter only moves forward, so IDs remain unique across managers.
+        """
+        with self.lock:
+            self.jobid_floor = max(int(self.jobid_floor), int(floor or 0))
+            candidates = [int(self.jobid_counter), self.jobid_floor]
+            if issued_counter is not None:
+                candidates.append(int(issued_counter))
+            self.jobid_counter = max(candidates)
+            return self.jobid_counter
 
     def _prepare_dependency_locked(self, parsed, job_name, owner, env,
                                    exclude_jobid=None):
@@ -4861,6 +4912,8 @@ def ping():
         "explicit_handover": True,
         "handover_mode": str(getattr(status, 'handover_mode', 'ACTIVE')),
         "manager_uuid": str(getattr(status, 'manager_uuid', '')),
+        "job_id_floor": int(getattr(jobs, 'jobid_floor', 0) or 0),
+        "next_job_id": int(jobs.jobid_counter),
     }
 
 
@@ -7204,6 +7257,7 @@ def _build_handover_snapshot(
 
     manager_values = {
         'jobid_counter': int(jobs.jobid_counter),
+        'job_id_floor': int(jobs.jobid_floor),
         'active_total': float(jobs.active_total),
         'active_inuse': max(0.0, active_inuse),
         'dcache_total': float(jobs.dcache_total),
@@ -7324,6 +7378,11 @@ def _apply_handover_snapshot(snapshot):
     transferred_exclusions = _cfg_compute_pilot_exclude_nodes(
         scheduler.get('compute_pilot_exclude_nodes',
                       getattr(status, 'compute_pilot_exclude_nodes', ())))
+    # Validate ID state before mutating the target. Legacy snapshots carry no
+    # floor; their counter still bounds every ID the source issued.
+    imported_jobid_floor = _cfg_job_id_floor(
+        jobs.jobid_floor, manager.get('job_id_floor'))
+    imported_jobid_counter = int(manager.get('jobid_counter', jobs.jobid_counter))
     prefixes = manager.get('controller_owner_prefixes', [])
     if not isinstance(prefixes, list):
         raise ValueError('invalid controller owner prefix registry')
@@ -7378,7 +7437,9 @@ def _apply_handover_snapshot(snapshot):
             ) or 0)
         jobs._apply_priority_override_locked(job)
         jobs._apply_owner_controller_role_locked(job)
-    jobs.jobid_counter = int(manager.get('jobid_counter', jobs.jobid_counter))
+    # Never go below the source's issued IDs, this manager's own counter, or
+    # its configured floor; an ID must not be reused after handover.
+    jobs.apply_jobid_floor(imported_jobid_floor, imported_jobid_counter)
     for name in (
         'active_total', 'active_inuse', 'dcache_total', 'dcache_inuse',
         'archive_total', 'archive_inuse', 'dcache_download_total',
@@ -10289,9 +10350,13 @@ def _remove_owned_instance_records():
 def main(scr, *args, **kwds):
     # A malformed exclusion must fail before registering an instance record;
     # otherwise an unusable manager could leave a stale discovery pointer.
+    startup_config = zslurm_shared.get_config()
     _cfg_compute_pilot_exclude_nodes(
-        zslurm_shared.get_config().get('compute_pilot_exclude_nodes'))
+        startup_config.get('compute_pilot_exclude_nodes'))
     cli_args = kwds.get('cli_args')
+    job_id_floor = _cfg_job_id_floor(
+        startup_config.get('job_id_floor'),
+        getattr(cli_args, 'job_id_floor', None))
     requested_recovery = getattr(cli_args, 'recover_instance', None)
     requested_instance = getattr(cli_args, 'instance_name', None)
     address = zslurm_shared.get_hostname()
@@ -10309,6 +10374,7 @@ def main(scr, *args, **kwds):
 
     status.instance_name = instance_name
     status.config = config
+    jobs.apply_jobid_floor(job_id_floor)
     _apply_cluster_config(status.config, discover_partitions=True)
     jobs.configure_transfer_limits(status.config)
     if 'autogrow_max_compute_nodes' not in status.config:
@@ -10895,8 +10961,11 @@ def main_headless(args):
     thread. Required for autonomous/agent operation and for testing the agent
     interface (see docs/agent-interface-plan.md). add_log_line() already no-ops
     its window writes when gb.wlog is None, so logging goes to cluster.log only."""
+    startup_config = zslurm_shared.get_config()
     _cfg_compute_pilot_exclude_nodes(
-        zslurm_shared.get_config().get('compute_pilot_exclude_nodes'))
+        startup_config.get('compute_pilot_exclude_nodes'))
+    job_id_floor = _cfg_job_id_floor(
+        startup_config.get('job_id_floor'), getattr(args, 'job_id_floor', None))
     address = zslurm_shared.get_hostname()
     requested_recovery = getattr(args, 'recover_instance', None)
     recovery_config = _prepare_explicit_recovery(
@@ -10911,6 +10980,7 @@ def main_headless(args):
 
     status.instance_name = instance_name
     status.config = config
+    jobs.apply_jobid_floor(job_id_floor)
     _apply_cluster_config(status.config, discover_partitions=True)
     jobs.configure_transfer_limits(status.config)
     if 'autogrow_max_compute_nodes' not in status.config:
@@ -11028,11 +11098,16 @@ def _cli_main():
         "--recover-instance", default=None,
         help="explicitly restart an unreachable local instance on its existing "
              "ports and RPC path so surviving chiefs can reconnect")
+    parser.add_argument(
+        "--job-id-floor", type=int, default=None, metavar="N",
+        help="issue job IDs at or above N (combined with the job_id_floor "
+             "config key; the larger value applies)")
     args, _unknown = parser.parse_known_args()
     if args.dry_run and not args.update_config:
         parser.error("--dry-run requires --update-config")
     if args.update_config:
-        if _unknown or args.headless or args.recover_instance or args.instance_name:
+        if (_unknown or args.headless or args.recover_instance
+                or args.instance_name or args.job_id_floor is not None):
             parser.error("--update-config cannot be combined with manager options")
         from zslurm_config import update_site_config
         try:

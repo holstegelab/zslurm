@@ -11,6 +11,9 @@ ZSlurm stores user configuration under `~/.zslurm`.
 - **Global config file**: `~/.zslurm/config.yaml`
 - **Per-instance files**: `~/.zslurm/instances/*.yaml`
 
+`ZSLURM_HOME` and `ZSLURM_CONFIG_FILE` move these to another directory and
+config file (see [config location](configuration.md#config-file-and-state-location)).
+
 Each running `zslurm` manager creates its own instance file containing runtime connection details such as:
 
 - **`bind_host`**
@@ -24,6 +27,45 @@ CLI tools auto-detect instances if there is only one running instance. If there 
 
 - **Per command**: use `--instance NAME`
 - **Session-wide**: set `ZSLURM_INSTANCE=NAME`
+- **Separate instance set**: set `ZSLURM_HOME` (and optionally
+  `ZSLURM_CONFIG_FILE`); clients then see only the instances in that directory
+
+### Stale instance cleanup and shared homes
+
+When a manager starts, it pings every instance file in its instance directory
+and deletes the files of managers that do not answer within ten seconds. It
+only reads and deletes `*.yaml` files directly inside the selected
+`instances/` directory; instance names cannot address a path outside it.
+
+With the shared default `~/.zslurm`, this covers every manager of the user:
+one that is briefly unreachable (overloaded, on a compute node behind a
+network problem, or paused) loses its discovery file, and its queued chiefs
+and clients can no longer find it by name. Workflow runs that must not depend
+on other work should use a private `ZSLURM_HOME`, so a manager started for one
+run never removes another run's instance files. Managers in different homes
+cannot see each other; a handover source and target, and every chief and
+client of a manager, must use the same `ZSLURM_HOME`.
+
+### Job-ID floor
+
+Without configuration, a manager starts numbering jobs at a random value below
+1,000,000. A new manager for an existing workflow (for example after
+`--recover-instance`, which restores no queue) can therefore issue an ID that
+an earlier manager already gave to a different job, and a workflow that keeps
+job IDs in its own records can confuse the two. Set `job_id_floor` in the
+config, or start the manager with `--job-id-floor N`, to start at or above N:
+
+```bash
+zslurm --headless --job-id-floor 5000000
+```
+
+Choose N above every ID recorded by earlier managers. A running manager
+reports `job_id_floor` and `next_job_id` in `health()` (`zsstatus`); record
+`next_job_id` before stopping a manager to choose the floor for its successor.
+Explicit handover keeps IDs unique without a floor: the target continues from
+the largest of the source's next ID, its own next ID and both floors, and keeps
+the larger floor. IDs never decrease. The floor is limited to 2,000,000,000 so
+that handover snapshots remain valid XML-RPC integers.
 
 ### Explicit manager handover
 
@@ -165,8 +207,8 @@ without the TUI. The [CLI reference](cli.md) covers monitoring output; the
 
 - **Headless manager**: `zslurm --headless` runs the RPC servers + controller without the
   curses UI (for unattended/agent operation and testing). Flags: `--no-autogrow`,
-  `--no-autoconsolidate`, `--enable-control`, `--control-token TOKEN`, and
-  `--instance-name NAME`. It prints a one-line JSON banner with the instance endpoint,
+  `--no-autoconsolidate`, `--enable-control`, `--control-token TOKEN`,
+  `--instance-name NAME`, and `--job-id-floor N` (also for the curses UI). It prints a one-line JSON banner with the instance endpoint,
   then runs until SIGTERM.
   On shutdown, failed Slurm cancellation requests are logged with their allocation
   IDs and cause a nonzero manager exit. A failed request does not unregister the
