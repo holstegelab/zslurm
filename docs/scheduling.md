@@ -343,6 +343,8 @@ GPU jobs default to one device; CPU/archive jobs default to zero. Positive
 memory, scratch requirements, dependencies and estimated runtime all fit on
 one GPU worker. Two GPUs on different workers cannot satisfy a two-GPU job.
 CPU demand never requests a GPU worker. CPU and GPU worker caps are separate.
+CPU jobs can, however, use the spare CPU/RAM of busy GPU workers; see
+[CPU backfill](#cpu-backfill-on-gpu-workers).
 
 Physical routes and allocation shapes remain site configuration. Spider's
 default GPU route is `gpu_a100_22c`; Snellius's is `gpu_a100` (override it, for
@@ -411,6 +413,38 @@ pre-handover grant cannot start on a subsequently reassigned device. CPU/RAM
 lease resizing does not release devices. Explicit handover preserves running
 GPU assignments and requeues unstarted grants, and rejects CPU-only targets.
 The separate legacy CCS checkpoint/restart mechanism is not transplanted.
+
+### CPU backfill on GPU workers
+
+A GPU job rarely needs a whole GPU node's cores and memory. Ordinary
+`-p compute` jobs (no GPUs) therefore backfill the spare host CPU/RAM of
+running GPU workers automatically; no job flag is needed. They are normal CPU
+jobs on that engine: same grant/acknowledgement handshake, leases, storage and
+transfer gates, dependencies, SSD and accounting, and their children see no
+GPUs. GPU work keeps priority:
+
+- **Reserved share**: per device, at least `gpu_cpu_reserved_per_device`
+  cores (default 1.25) and `gpu_mem_reserved_mb_per_device` MB (default 4096)
+  stay reserved, raised to the largest per-device CPU/memory share of any
+  running or queued GPU job that fits the worker. Backfill only uses the rest,
+  optionally capped by `gpu_cpu_backfill_max_cores` / `gpu_cpu_backfill_max_mem_mb`.
+  A backfill job whose lease grows beyond that budget is refused, while
+  shrinking is always allowed. When a pending GPU job is the worker's
+  capacity-wait target (`capacity_wait_*`), backfill only uses the surplus
+  whatever its priority. Running backfill is never preempted.
+- **Runtime**: backfill must fit the worker's remaining walltime with
+  `job_walltime_buffer_sec`, and on a phasing-out worker the same
+  [phase-out backfill window](#backfilling-a-phasing-out-engine) as other work.
+- **No life support**: a GPU worker admits new backfill only while it has GPU
+  work (including unacknowledged grants) or runnable queued GPU demand that
+  fits it. Otherwise it accepts none, so it drains and retires normally;
+  backfill already running there finishes first.
+- **Autogrow**: compute autogrow does not grow for CPU jobs that fit the
+  backfill headroom of GPU workers currently admitting backfill. CPU demand
+  never requests, retains or restores a GPU worker.
+
+Set `gpu_cpu_backfill_enable: false` to keep CPU work off GPU workers.
+Backfill does not grab grants already made to CPU workers.
 
 The chief sets worker-local `CUDA_VISIBLE_DEVICES`, NVIDIA visibility and
 Apptainer/Singularity overrides; CPU children see no GPUs. This is cooperative

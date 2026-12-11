@@ -3430,6 +3430,26 @@ class JobManager(object):
         return (max(0.0, float(getattr(engine, 'cores', float('inf'))) - used_cpu),
                 max(0.0, float(getattr(engine, 'totmem', float('inf'))) - used_mem))
 
+    def _cpu_backfill_open_locked(self, engine, timeleft, walltime_buffer):
+        """May this GPU worker admit NEW CPU backfill?
+
+        Only while it has GPU work (including unacknowledged grants) or
+        runnable queued GPU demand that fits it. Backfill alone must never
+        keep a GPU pilot alive: without GPU demand it drains and retires
+        normally, and its running backfill jobs simply finish.
+        """
+        if (engine is None or engine.partition != 'gpu' or not engine.gpu_devices
+                or not zslurm_gpu.cpu_backfill_enabled(status.config)):
+            return False
+        if engine.gpu_allocations:
+            return True
+        return any(job.partition == 'gpu' and job.state in queue_states
+                   and 0 < job.ngpus <= len(engine.gpu_devices)
+                   and job.ncpu <= engine.cores and job.mem <= engine.totmem
+                   and job.reqtime + walltime_buffer <= timeleft
+                   and self._dependency_allows_run_locked(job)
+                   for job in self.jobs_by_id.values())
+
     def request_jobs(self, myid, current_cpu, current_mem, partition):
         phaseout_window = None
         phaseout_backfill_min_age = 0.0
@@ -3520,6 +3540,11 @@ class JobManager(object):
                 current_cpu - sum(float(j.ncpu) for j in own_assigned)))
             current_mem = max(0.0, min(free_mem,
                 current_mem - sum(float(j.mem) for j in own_assigned)))
+            # CPU-only compute jobs may backfill a GPU worker's spare host
+            # CPU/RAM, within a budget that keeps each device's share free.
+            backfill_open = self._cpu_backfill_open_locked(e, timeleft, walltime_buffer)
+            backfill_cpu, backfill_mem = (zslurm_gpu.backfill_headroom(
+                e, self.jobs_by_id.values(), status.config) if backfill_open else (0.0, 0.0))
 
             jobs_view = self._jobs_in_priority_order(
                 lastin_first=(status.lastin_first and partition != 'archive')
@@ -3644,10 +3669,13 @@ class JobManager(object):
                     return False
                 if job.ngpus > len(zslurm_gpu.available_devices(e)):
                     return False
+                backfill = zslurm_gpu.is_cpu_backfill(job, e)
+                if backfill and (job.ncpu > backfill_cpu or job.mem > backfill_mem):
+                    return False
                 if (protected_job is not None
                         and protected_job.state in queue_states
                         and job is not protected_job
-                        and job.priority < protected_job.priority):
+                        and (job.priority < protected_job.priority or backfill)):
                     # Backfill only the surplus, so successive completions can
                     # accumulate a slot. Equal/higher priority still wins.
                     return (job.ncpu <= max(0.0, current_cpu - protected_job.ncpu)
@@ -3656,7 +3684,10 @@ class JobManager(object):
                 return True
 
             def eligible(job, check_free=True):
-                if job.partition != partition:
+                if job.partition != partition and not (
+                        backfill_open and zslurm_gpu.is_cpu_backfill(job, e)
+                        and job.state in queue_states):
+                    # Backfill never takes over another engine's grant.
                     return False
                 self._apply_owner_controller_role_locked(job)
                 if (isinstance(getattr(job, 'env', None), dict)
@@ -3766,6 +3797,7 @@ class JobManager(object):
                 if fitting_priority is not None:
                     for target in jobs_view:
                         if (target.state not in queue_states
+                                or target.partition != partition
                                 or target.priority <= fitting_priority
                                 or now_ts - float(getattr(target, 'submit_ts', now_ts)) < min_age
                                 or not eligible(target, check_free=False)
@@ -3786,7 +3818,7 @@ class JobManager(object):
 
 
             for job in own_assigned:
-                if (job.partition == partition
+                if ((job.partition == partition or zslurm_gpu.is_cpu_backfill(job, e))
                         and job.reqtime + walltime_buffer <= timeleft
                         and job.ncpu <= cores and job.mem <= totmem
                         and _ssd_ok(job, e)):
@@ -3932,6 +3964,11 @@ class JobManager(object):
 
                     current_cpu -= job.ncpu
                     current_mem -= job.mem
+                    if zslurm_gpu.is_cpu_backfill(job, e):
+                        backfill_cpu -= job.ncpu
+                        backfill_mem -= job.mem
+                        add_log_line(gb, f"Job {job.jobid} is CPU backfill on GPU node {myid} "
+                                     f"({backfill_cpu:.1f} cores/{backfill_mem:.0f} MB backfill budget left)", BLUE)
 
                     res = (
                         job.jobid,
@@ -4357,6 +4394,24 @@ class JobManager(object):
                         f"{target_cpu} cores/{target_mem_mb} MB"
                     ),
                 }
+            if zslurm_gpu.is_cpu_backfill(job, engine):
+                # Growth of CPU backfill on a GPU worker stays inside the
+                # backfill budget; shrinking is always allowed.
+                budget_cpu, budget_mem = zslurm_gpu.backfill_headroom(
+                    engine, self.jobs_by_id.values(), status.config,
+                    exclude_jobid=key)
+                if ((target_cpu > old_cpu + 1e-9 and target_cpu > budget_cpu + 1e-9)
+                        or (target_mem_mb > old_mem_mb + 1e-9
+                            and target_mem_mb > budget_mem + 1e-9)):
+                    return {
+                        'ok': False,
+                        'code': 4,
+                        'message': (
+                            f"GPU engine {nodeid} reserves the remaining "
+                            f"capacity for GPU work; CPU backfill budget is "
+                            f"{budget_cpu:.2f} cores/{budget_mem:.0f} MB"
+                        ),
+                    }
 
             engine.res_cpu_reserved = _snap_reservation(future_cpu)
             engine.res_mem_reserved_mb = _snap_reservation(future_mem_mb)
@@ -7928,6 +7983,38 @@ def _autogrow_minimum_runtime(eligible, walltime_buffer):
     return int(math.ceil(floor / 60.0)) * 60
 
 
+def _cpu_backfill_unabsorbed(pending, all_engines, walltime_buffer, now=None):
+    """Drop CPU jobs that fit spare backfill capacity on running GPU workers.
+
+    Such jobs need no new CPU pilot. Only GPU workers that currently admit
+    backfill are credited, so CPU demand never keeps or grows a GPU pilot.
+    """
+    if not pending or not zslurm_gpu.cpu_backfill_enabled(status.config):
+        return list(pending)
+    now = time.time() if now is None else now
+    workers = []
+    with jobs.lock:
+        for engine in list(all_engines):
+            if (engine is None or engine.partition != 'gpu' or engine.stopping
+                    or engines.engine_by_id.get(engine.engine_id) is not engine
+                    or (engine.cluster_id not in (None, False, '')
+                        and (not engine.managed or engine.slurm_state != 'R'))):
+                continue
+            timeleft = float(engine.timeleft)
+            if engine.status == PHASING_OUT:
+                timeleft = min(timeleft, phaseout_backfill_window(engine, now))
+            if not jobs._cpu_backfill_open_locked(engine, timeleft, walltime_buffer):
+                continue
+            free_cpu, free_mem = jobs._engine_headroom_locked(engine.engine_id)
+            budget_cpu, budget_mem = zslurm_gpu.backfill_headroom(
+                engine, jobs.jobs_by_id.values(), status.config)
+            workers.append(dict(
+                cpu=min(free_cpu, budget_cpu), mem=min(free_mem, budget_mem),
+                runtime=timeleft - walltime_buffer, has_ssd=bool(engine.has_ssd),
+                ssd_gb=max(0.0, engine.ssd_total_gb - engine.res_ssd_reserved_gb)))
+    return zslurm_gpu.unabsorbed_by_backfill(pending, workers)
+
+
 def compute_autogrow_plan(all_engines, partition):
     eligible = []
     unserviceable = []
@@ -7968,6 +8055,9 @@ def compute_autogrow_plan(all_engines, partition):
             download_available -= download_need
             upload_available -= upload_need
             s3_download_available -= jobs._s3_download_slot_need(j)
+
+    if partition == 'compute':
+        eligible = _cpu_backfill_unabsorbed(eligible, all_engines, walltime_buffer)
 
     if not eligible and unserviceable:
         return dict(

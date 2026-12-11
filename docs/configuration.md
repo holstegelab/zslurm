@@ -43,6 +43,12 @@ The manager reads the following cluster-policy keys from `~/.zslurm/config.yaml`
 - **`gpu_partition`**, **`autogrow_max_gpu_nodes`**, **`consolidation_min_gpu_engines`**
   - physical GPU route and separate GPU fleet limits (GPU autogrow cap defaults
     to 2 nodes on Spider, 1 on Snellius, 0 elsewhere); see [GPU jobs](scheduling.md#gpu-jobs)
+- **`gpu_cpu_backfill_enable`** (default `true`), **`gpu_cpu_reserved_per_device`**
+  (default `1.25`), **`gpu_mem_reserved_mb_per_device`** (default `4096`),
+  **`gpu_cpu_backfill_max_cores`**, **`gpu_cpu_backfill_max_mem_mb`** (default unlimited)
+  - let CPU-only compute jobs use the spare CPU/RAM of busy GPU workers while
+    keeping a per-device share for GPU work; see
+    [CPU backfill](scheduling.md#cpu-backfill-on-gpu-workers)
 - **`scratch_use_tmpdir`**, **`scratch_capacity_gb`**, **`scratch_capacity_gb_per_core`**
   - chief settings for accepting allocation-local `TMPDIR` and bounding scratch
     capacity; when both capacity limits are set, the smaller applies
