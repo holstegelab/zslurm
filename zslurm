@@ -7904,10 +7904,12 @@ def _partial_engine_schedulable_memory_mb(cores):
 def compute_partition_profile(partition):
     """Profile of a Slurm partition; for a 'genoa,rome' request, the smaller
     member's cores and memory, so a pilot Slurm may start on either partition
-    is never credited with more than it can deliver."""
+    is never credited with more than it can deliver. A profile configured under
+    the combined name itself (Spider: 'normal,infinite') takes precedence."""
     name = str(partition or '')
-    if ',' not in name:
-        return status.node_profiles.get(name) or {}
+    exact = status.node_profiles.get(name) or {}
+    if exact or ',' not in name:
+        return exact
     members = [status.node_profiles.get(part.strip()) or {}
                for part in name.split(',') if part.strip()]
     if not members or not all(members):
@@ -8180,7 +8182,10 @@ def compute_autogrow_plan(all_engines, partition):
             cid, part_name, _age, _scratch = detail
         except (TypeError, ValueError):
             continue
-        if not set(str(part_name).split(',')) <= set(unique_part):
+        # A combined request is either one configured entry ('normal,infinite')
+        # or several joined by the planner ('genoa,rome').
+        if (part_name not in unique_part
+                and not set(str(part_name).split(',')) <= set(unique_part)):
             continue
         queued_detail_counts[part_name] += 1
         prof = compute_partition_profile(part_name)
