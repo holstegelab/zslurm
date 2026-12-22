@@ -176,6 +176,39 @@ class PartialPilotAutogrowTests(unittest.TestCase):
         )
         self.assertEqual(manager.engine_by_clusterid["411"].timeleft, 86400)
 
+    def test_squeue_keeps_registered_chief_capacity_of_a_smaller_pilot(self):
+        z = self.zslurm
+        z._apply_cluster_config(
+            {
+                "cluster_site": "spider",
+                "autogrow_enable": True,
+                "autogrow_max_compute_nodes": 33,
+                "autogrow_dynamic_engine_cores": False,
+            }
+        )
+        profile_cores, _ = z._autogrow_engine_capacity("normal", 24)
+        self.assertGreater(profile_cores, 24.0)   # the profile alone would overstate the pilot
+        output = (
+            "511|511||test-instance|1-00:00:00|R|wn-x|normal|00:01:00||24|None\n"
+            "512|512||test-instance|1-00:00:00|PD||normal|00:01:00||24|Priority\n"
+        )
+        process = mock.Mock()
+        process.returncode = 0
+        process.communicate.return_value = (output.encode("utf-8"), b"")
+        manager = z.EngineManager()
+        registered = z.Engine("wn-x", 24.0, 191000.0, "compute")
+        registered.cluster_id = "511"
+        manager.engine_by_id["wn-x"] = registered
+        manager.engine_by_clusterid["511"] = registered
+
+        with mock.patch.object(z, "Popen", return_value=process):
+            manager._check_cluster_engines()
+
+        self.assertEqual(manager.engine_by_clusterid["511"].cores, 24.0)
+        self.assertEqual(manager.engine_by_clusterid["511"].totmem, 191000.0)
+        # A queued placeholder still takes the planned capacity until its chief registers.
+        self.assertEqual(manager.engine_by_clusterid["512"].cores, profile_cores)
+
     def test_start_slurm_uses_partial_core_request_and_placeholder_capacity(self):
         z = self.zslurm
         z.status.instance_name = "test-instance"

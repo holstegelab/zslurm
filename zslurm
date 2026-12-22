@@ -5736,13 +5736,19 @@ class EngineManager(object):
                 # Never use the shared array base as a single-pilot cancel/
                 # hold/query target. Materialized unique job IDs remain valid.
                 engine.slurm_job_id = cid if raw_id == jid_raw and task and task != "N/A" else (raw_id or cid)
-                expected_cores, expected_mem_mb = _autogrow_engine_capacity(
-                    cpartition, cnumcpus
-                )
-                if expected_cores > 0.0:
-                    engine.cores = expected_cores
-                if expected_mem_mb > 0.0:
-                    engine.totmem = expected_mem_mb
+                # Only a placeholder (queued, or running before its chief registered) takes
+                # the planned capacity. A registered chief reported its real allocation
+                # (zslurm_chief -c/-m from the sbatch request); overwriting it with the
+                # partition profile made a 24-core pilot count as a 64-core one, so the
+                # capacity wait reserved it for jobs that can never fit there.
+                if engine.engine_id in (None, "", "?"):
+                    expected_cores, expected_mem_mb = _autogrow_engine_capacity(
+                        cpartition, cnumcpus
+                    )
+                    if expected_cores > 0.0:
+                        engine.cores = expected_cores
+                    if expected_mem_mb > 0.0:
+                        engine.totmem = expected_mem_mb
                 if engine.engine_id == "?":
                     engine.partition = _worker_kind(cpartition)
                     engine.planned_gpus = int(status.node_profiles.get(cpartition, {}).get('gpus', 0))
