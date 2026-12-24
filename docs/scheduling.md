@@ -351,7 +351,13 @@ default GPU route is `gpu_a100_22c`; Snellius's is `gpu_a100` (override it, for
 example with `gpu_h100`, together with that partition's profile). Absent routes
 are disabled when `sinfo` discovery succeeds. Each site ships a verified
 whole-node profile for its default GPU partition, merged into `node_profiles`
-unless you define that partition yourself:
+unless you define that partition yourself. A partial override keeps the site
+profile's `has_ssd`/`ssd_gb` unless you set them; a profile with `has_ssd: true`
+but no `ssd_gb` takes the chief's scratch cap (`scratch_capacity_gb` or
+`scratch_capacity_gb_per_core` times `cores`), or is unconstrained if neither
+is set. Without `has_ssd` the planner counts every `ssd_use: required` GPU job
+as unfit and never grows; `zscontrol autogrow-plan` shows `profile_has_ssd`
+and `profile_ssd_gb` in the GPU plan detail.
 
 | Site | Partition | Cores | `mem_gb` | GPUs | Scratch (`ssd_gb`) | Autogrow cap |
 | --- | --- | --- | --- | --- | --- | --- |

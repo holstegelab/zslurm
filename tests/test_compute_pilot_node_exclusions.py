@@ -74,17 +74,19 @@ def test_default_is_empty_on_spider_and_snellius(z, monkeypatch):
                        submit(z, monkeypatch, partition, cores=cores))
 
 
+@pytest.mark.parametrize("partition", ["normal", "normal,infinite"])
 @pytest.mark.parametrize("n,cores,floor", [
     (1, 2, None),                 # manual/normal pilot
     (3, 30, 49 * 3600),          # autogrow array with workload-aware floor
 ])
 def test_configured_spider_compute_exclusion_is_in_original_sbatch(
-        z, monkeypatch, n, cores, floor):
+        z, monkeypatch, n, cores, floor, partition):
     configure(z, compute_pilot_exclude_nodes=["wn-la-11"])
     assert z.health()["compute_pilot_node_exclusions"] is True
     assert z.health()["compute_pilot_exclude_nodes"] == ["wn-la-11"]
     assert z.get_status_json()["scheduler"]["compute_pilot_exclude_nodes"] == ["wn-la-11"]
-    command = submit(z, monkeypatch, "normal", n=n, cores=cores, floor=floor)
+    command = submit(z, monkeypatch, partition, n=n, cores=cores, floor=floor)
+    assert command[command.index("-p") + 1] == partition
     assert command.count("--exclude=wn-la-11") == 1
     assert not any(arg == "scontrol" for arg in command)
     if n > 1:
@@ -201,6 +203,63 @@ def test_exclusion_survives_serialized_manager_handover(z, monkeypatch):
         "managed": True, "observed_in_last_squeue": False,
     }]
     assert "--exclude=wn-la-11" in submit(z, monkeypatch, "normal")
+
+
+def test_grow_rpc_on_default_multi_partition_passes_exclusion(z, monkeypatch):
+    # 'zscontrol grow' without --partition uses default_partition, which may
+    # name several Slurm partitions (normal,infinite): still a compute pilot.
+    configure(z, default_partition="normal,infinite",
+              compute_pilot_exclude_nodes=["wn-la-02", "wn-la-11"])
+    z.status.enable_control_rpc = True
+    z.status.control_token = "token"
+    commands = []
+    monkeypatch.setattr(z, "Popen", lambda args, **kwargs: (
+        commands.append(tuple(args))
+        or SimpleNamespace(communicate=lambda: (b"777\n", b""))))
+    result = z.grow("token", 2, None, "1-00:00:00", "", 24)
+    assert result["ok"] is True and result["partition"] == "normal,infinite"
+    (command,) = commands
+    assert command[command.index("-p") + 1] == "normal,infinite"
+    assert command.count("--exclude=wn-la-02,wn-la-11") == 1
+
+
+def test_handover_keeps_exclusions_added_to_target_config(z):
+    # The source predates the newest exclusion; the target loaded it from its
+    # config. Both must remain excluded after the import.
+    configure(z, compute_pilot_exclude_nodes=["wn-la-02"])
+    z.status.instance_name = "target"
+    z.status.manager_uuid = "target-uuid"
+    z.status.handover_secret = "secret"
+    snapshot = {
+        "schema_version": z.HANDOVER_SCHEMA_VERSION,
+        "target_manager_uuid": "target-uuid",
+        "handover_id": "transfer",
+        "source": {"instance": "source", "manager_uuid": "source-uuid"},
+        "source_instance_names": ["source"],
+        "scheduler": {"compute_pilot_exclude_nodes": ["wn-la-03", "wn-la-04"]},
+        "jobs": [], "engines": [],
+    }
+    result = z.receive_handover("secret", "transfer", snapshot)
+    assert result["ok"] is True
+    expected = ["wn-la-02", "wn-la-03", "wn-la-04"]
+    assert z.health()["compute_pilot_exclude_nodes"] == expected
+    assert z.status.config["compute_pilot_exclude_nodes"] == expected
+
+
+def test_handover_union_over_the_limit_is_refused_without_import(z):
+    configure(z, compute_pilot_exclude_nodes=[f"wn-a-{i}" for i in range(40)])
+    z.status.manager_uuid = "target-uuid"
+    z.status.handover_secret = "secret"
+    snapshot = {
+        "schema_version": z.HANDOVER_SCHEMA_VERSION,
+        "target_manager_uuid": "target-uuid",
+        "scheduler": {"compute_pilot_exclude_nodes":
+                      [f"wn-b-{i}" for i in range(40)]},
+    }
+    result = z.receive_handover("secret", "transfer", snapshot)
+    assert result["ok"] is False and "at most 64" in result["error"]
+    assert z.status.handover_mode == "ACTIVE"
+    assert len(z.status.compute_pilot_exclude_nodes) == 40
 
 
 def test_registry_lists_queued_arrays_and_running_pilots_without_slurm_mutation(

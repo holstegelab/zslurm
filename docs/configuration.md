@@ -130,6 +130,14 @@ The manager reads the following cluster-policy keys from `~/.zslurm/config.yaml`
   - partition to fall back to if no preferred autogrow partition scores better
 - **`autogrow_fat_partitions`**
   - partitions treated as large/fat nodes during autogrow heuristics
+- **`compute_pilot_exclude_nodes`**
+  - explicit hostnames (YAML list or comma-separated, at most 64; no ranges)
+    that compute pilots must avoid. Every compute pilot sbatch, manual
+    `zscontrol grow` and autogrow alike and for any partition string such as
+    `normal,infinite`, carries `--exclude=` with this list. A manager handover
+    keeps the union of the source's list and the target's own config, so a
+    node added to the target's config before the handover stays excluded.
+    Changing the list of a running manager needs a restart or handover.
 
 #### Thin and fat growth (Snellius)
 

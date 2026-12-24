@@ -826,6 +826,38 @@ def _cfg_node_profiles(value, default=None):
     return out or copy.deepcopy(default)
 
 
+def _complete_gpu_profile_scratch(profiles, configured, site_profiles, cfg):
+    """Fill GPU-profile scratch fields the configuration left out.
+
+    A site-local override of a shipped GPU profile (for example to change
+    mem_gb) must not silently drop the site's verified SSD: without has_ssd the
+    GPU planner deems every ssd_use=required job unfit and never grows. Fields
+    given explicitly always win. A profile that has SSD but no ssd_gb takes the
+    chief's scratch cap (scratch_capacity_gb / scratch_capacity_gb_per_core).
+    """
+    configured = configured if isinstance(configured, dict) else {}
+    for name, profile in profiles.items():
+        if 'gpus' not in profile:
+            continue
+        given = configured.get(name)
+        given = given if isinstance(given, dict) else {}
+        site = site_profiles.get(name, {})
+        if 'has_ssd' not in given and 'has_ssd' in site:
+            profile['has_ssd'] = bool(site.get('has_ssd'))
+            if 'ssd_gb' not in given:
+                profile['ssd_gb'] = float(site.get('ssd_gb', 0.0) or 0.0)
+        if profile.get('has_ssd') and float(profile.get('ssd_gb', 0.0) or 0.0) <= 0.0:
+            limits = []
+            fixed = _cfg_float(cfg.get('scratch_capacity_gb'), 0.0)
+            per_core = _cfg_float(cfg.get('scratch_capacity_gb_per_core'), 0.0)
+            if fixed > 0.0:
+                limits.append(fixed)
+            if per_core > 0.0 and float(profile.get('cores', 0) or 0) > 0:
+                limits.append(per_core * float(profile['cores']))
+            if limits:
+                profile['ssd_gb'] = min(limits)
+
+
 def _cluster_defaults(config=None):
     """Return safe site defaults without requiring a site-specific fork.
 
@@ -1228,8 +1260,11 @@ def _apply_cluster_config(config, *, discover_partitions=False):
     status.node_profiles = _cfg_node_profiles(
         cfg.get("node_profiles"), defaults["node_profiles"]
     )
-    for name, profile in _cfg_node_profiles(defaults["gpu_node_profiles"], {}).items():
+    site_gpu_profiles = _cfg_node_profiles(defaults["gpu_node_profiles"], {})
+    for name, profile in site_gpu_profiles.items():
         status.node_profiles.setdefault(name, profile)
+    _complete_gpu_profile_scratch(status.node_profiles, cfg.get("node_profiles"),
+                                  site_gpu_profiles, cfg)
     if isinstance(config, dict):
         # Read from status.config throughout; an explicit 0 still disables.
         config.setdefault("autogrow_max_gpu_nodes", defaults["autogrow_max_gpu_nodes"])
@@ -7373,17 +7408,26 @@ def _validate_gpu_handover_snapshot(snapshot):
         owned.update(devices)
 
 
+def _handover_exclusions(scheduler):
+    """Source exclusions plus the target's own; raises ValueError if invalid."""
+    source = _cfg_compute_pilot_exclude_nodes(
+        (scheduler or {}).get('compute_pilot_exclude_nodes', ()))
+    target = _cfg_compute_pilot_exclude_nodes(
+        getattr(status, 'compute_pilot_exclude_nodes', ()))
+    return _cfg_compute_pilot_exclude_nodes(list(set(source) | set(target)))
+
+
 def _apply_handover_snapshot(snapshot):
     """Import a source snapshot into an already-validated empty target."""
     _validate_gpu_handover_snapshot(snapshot)
     manager = snapshot.get('manager', {}) or {}
     scheduler = snapshot.get('scheduler', {}) or {}
     # Validate the transferred submission policy before mutating the target.
-    # Legacy snapshots lack this key and therefore retain the target's
-    # instance-loaded policy rather than accidentally clearing it.
-    transferred_exclusions = _cfg_compute_pilot_exclude_nodes(
-        scheduler.get('compute_pilot_exclude_nodes',
-                      getattr(status, 'compute_pilot_exclude_nodes', ())))
+    # The effective policy is the union of the source's exclusions and the
+    # target's instance-loaded ones: nodes added to the target's config (e.g.
+    # after a pilot died there) must stay excluded after the import. Legacy
+    # snapshots lack the key and keep the target's policy unchanged.
+    transferred_exclusions = _handover_exclusions(scheduler)
     # Validate ID state before mutating the target. Legacy snapshots carry no
     # floor; their counter still bounds every ID the source issued.
     imported_jobid_floor = _cfg_job_id_floor(
@@ -7570,10 +7614,7 @@ def receive_handover(secret, handover_id, snapshot):
         return {'ok': False, 'code': 3,
                 'error': f"target is in handover state {status.handover_mode}"}
     try:
-        _cfg_compute_pilot_exclude_nodes(
-            (snapshot.get('scheduler', {}) or {}).get(
-                'compute_pilot_exclude_nodes',
-                getattr(status, 'compute_pilot_exclude_nodes', ())))
+        _handover_exclusions(snapshot.get('scheduler', {}) or {})
     except ValueError as error:
         return {'ok': False, 'code': 3, 'error': str(error)}
 
@@ -8729,7 +8770,9 @@ def gpu_worker_profile(partition=None):
                 zslurm_gpu.worker_memory_mb(memory, memory, status.config), int(profile.get('gpus', 0))),
                 runtime=parse_timeleft(status.autogrow_runtime_default),
                 has_ssd=bool(profile.get('has_ssd', False)),
-                ssd_gb=float(profile.get('ssd_gb', 0)))
+                ssd_gb=(float(profile.get('ssd_gb', 0) or 0)
+                        if float(profile.get('ssd_gb', 0) or 0) > 0 or not profile.get('has_ssd')
+                        else float('inf')))
 
 
 def _gpu_worker_records(all_engines, include_automatic_drains=False):
@@ -8811,10 +8854,13 @@ def compute_gpu_autogrow_plan(all_engines):
         nodes = min(nodes, max(0, ceiling - allocated))
         minimum = max((r['runtime'] for r in requests), default=0)
         minimum += float(status.config.get('autogrow_time_min_headroom_sec', 3600))
+        ssd_gb = profile['ssd_gb']
         return dict(best_nodes=nodes, best_part=status.gpu_partition,
                     eligible_n=len(requests), unfit_jobs=unfit + packing_unfit,
                     allocated_nodes=allocated, max_nodes=ceiling,
-                    minimum_runtime_seconds=minimum)
+                    minimum_runtime_seconds=minimum,
+                    profile_has_ssd=bool(profile['has_ssd']),
+                    profile_ssd_gb=None if ssd_gb == float('inf') else float(ssd_gb))
 
 
 def consolidate_gpu_engines(all_engines, now):

@@ -666,3 +666,62 @@ def test_worker_group_slurm_counts_gpu_separately(z, monkeypatch):
     assert z.engines.cluster_queued_engines_gpu == 1
     assert z.engines.cluster_running_engines == z.engines.cluster_queued_engines == 0
     assert z.engines.engine_by_clusterid['124'].planned_gpus == 2
+
+
+def _spider(z, **overrides):
+    config = dict(z.status.config, cluster_site='spider', **overrides)
+    z.status.config = config
+    z._apply_cluster_config(config)
+
+
+def test_partial_site_gpu_profile_override_keeps_site_scratch(z):
+    # A local override (here only mem_gb) must not silently drop the SSD.
+    _spider(z, node_profiles={'normal': {'cores': 64, 'mem_gb': 256},
+        'gpu_a100_22c': {'cores': 44, 'mem_gb': 300, 'gpus': 2, 'gpu_type': 'a100'}})
+    profile = z.status.node_profiles['gpu_a100_22c']
+    assert profile['mem_gb'] == 300 and profile['has_ssd'] is True
+    assert profile['ssd_gb'] == 3200
+    assert z.gpu_worker_profile()['has_ssd'] is True
+
+
+def test_explicit_gpu_profile_scratch_fields_win(z):
+    _spider(z, node_profiles={'gpu_a100_22c': {'cores': 44, 'mem_gb': 320,
+        'gpus': 2, 'has_ssd': False}})
+    assert z.status.node_profiles['gpu_a100_22c']['has_ssd'] is False
+    _spider(z, node_profiles={'gpu_a100_22c': {'cores': 44, 'mem_gb': 320,
+        'gpus': 2, 'has_ssd': True, 'ssd_gb': 1000}})
+    assert z.status.node_profiles['gpu_a100_22c']['ssd_gb'] == 1000
+
+
+def test_gpu_profile_ssd_size_follows_chief_scratch_cap(z):
+    _spider(z, scratch_capacity_gb_per_core=73, node_profiles={'gpu_x': {
+        'cores': 44, 'mem_gb': 320, 'gpus': 2, 'has_ssd': True}})
+    assert z.status.node_profiles['gpu_x']['ssd_gb'] == 73 * 44
+    # Without any cap the size is unknown: SSD jobs are not limited by it.
+    _spider(z, scratch_capacity_gb_per_core=0, node_profiles={'gpu_x': {
+        'cores': 44, 'mem_gb': 320, 'gpus': 2, 'has_ssd': True}})
+    z.status.gpu_partition = 'gpu_x'
+    assert z.gpu_worker_profile()['ssd_gb'] == float('inf')
+
+
+def test_gpu_autogrow_grows_for_ssd_required_jobs_with_partial_override(z):
+    _spider(z, autogrow_max_gpu_nodes=5, node_profiles={
+        'normal': {'cores': 64, 'mem_gb': 256},
+        'gpu_a100_22c': {'cores': 44, 'mem_gb': 320, 'gpus': 2, 'gpu_type': 'a100'}})
+    for _ in range(4):
+        z.jobs.submit_job('dc_infer', '/bin/true', '/tmp', {}, 1.2, 3456,
+            5580, 0, None, 0, 0, 0, 0, 0, 0, 'gpu', 0, '', '', 'required', 148,
+            'tester', None, 100, 1)
+    plan = z.compute_gpu_autogrow_plan([])
+    assert plan['unfit_jobs'] == 0 and plan['eligible_n'] == 4
+    assert plan['best_nodes'] == 2
+    assert plan['profile_has_ssd'] is True and plan['profile_ssd_gb'] == 3200
+
+
+def test_gpu_plan_reports_missing_profile_ssd(z):
+    z.jobs.submit_job('dc_infer', '/bin/true', '/tmp', {}, 1.2, 3456,
+        5580, 0, None, 0, 0, 0, 0, 0, 0, 'gpu', 0, '', '', 'required', 148,
+        'tester', None, 100, 1)
+    plan = z.compute_gpu_autogrow_plan([])
+    assert plan['unfit_jobs'] == 1 and plan['best_nodes'] == 0
+    assert plan['profile_has_ssd'] is False
